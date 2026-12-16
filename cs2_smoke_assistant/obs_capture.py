@@ -17,6 +17,48 @@ from websocket import WebSocketException
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_HOTKEY = "<ctrl>+<alt>+s"
+DEFAULT_PREVIOUS_HOTKEY = "<alt>+<f6>"
+DEFAULT_NEXT_HOTKEY = "<alt>+<f7>"
+_FORBIDDEN_NAVIGATION_KEYS = {
+    "a",
+    "control",
+    "control_l",
+    "control_r",
+    "ctrl",
+    "ctrl_l",
+    "ctrl_r",
+    "d",
+    "down",
+    "end",
+    "home",
+    "left",
+    "page_down",
+    "page_up",
+    "right",
+    "s",
+    "space",
+    "up",
+    "w",
+}
+
+
+def _validate_navigation_hotkey(hotkey: str, setting_name: str) -> None:
+    if not hotkey.strip():
+        raise OBSConfigurationError(f"{setting_name} must not be empty.")
+    keys = {
+        part.strip().strip("<>").casefold()
+        for part in hotkey.split("+")
+    }
+    if keys & _FORBIDDEN_NAVIGATION_KEYS:
+        raise OBSConfigurationError(
+            f"{setting_name} must not use Ctrl, Space, WASD, or navigation keys."
+        )
+
+
+def _normalize_hotkey(hotkey: str) -> tuple[str, ...]:
+    return tuple(
+        sorted(part.strip().strip("<>").casefold() for part in hotkey.split("+"))
+    )
 
 
 class OBSConfigurationError(ValueError):
@@ -51,6 +93,8 @@ class OBSSettings:
     hotkey: str = DEFAULT_HOTKEY
     retry_attempts: int = 1
     retry_delay_seconds: float = 0.5
+    previous_hotkey: str = DEFAULT_PREVIOUS_HOTKEY
+    next_hotkey: str = DEFAULT_NEXT_HOTKEY
 
     def __post_init__(self) -> None:
         if not self.host.strip():
@@ -63,6 +107,18 @@ class OBSSettings:
             )
         if not self.hotkey.strip():
             raise OBSConfigurationError("CS2SA_HOTKEY must not be empty.")
+        _validate_navigation_hotkey(
+            self.previous_hotkey,
+            "CS2SA_PREVIOUS_HOTKEY",
+        )
+        _validate_navigation_hotkey(self.next_hotkey, "CS2SA_NEXT_HOTKEY")
+        configured_hotkeys = {
+            _normalize_hotkey(self.hotkey),
+            _normalize_hotkey(self.previous_hotkey),
+            _normalize_hotkey(self.next_hotkey),
+        }
+        if len(configured_hotkeys) != 3:
+            raise OBSConfigurationError("OBS capture and lineup hotkeys must be unique.")
         if self.retry_attempts < 0:
             raise OBSConfigurationError("Retry attempts cannot be negative.")
         if self.retry_delay_seconds < 0:
@@ -73,7 +129,7 @@ class OBSSettings:
         cls,
         environ: Mapping[str, str] | None = None,
     ) -> "OBSSettings":
-        """Create settings from OBS_* and CS2SA_HOTKEY environment variables."""
+        """Create settings from OBS_* and CS2SA_* environment variables."""
         values = os.environ if environ is None else environ
         try:
             port = int(values.get("OBS_PORT", "4455"))
@@ -88,6 +144,14 @@ class OBSSettings:
             source_name=values.get("OBS_SOURCE", "").strip(),
             save_dir=Path(save_dir_value) if save_dir_value else None,
             hotkey=values.get("CS2SA_HOTKEY", DEFAULT_HOTKEY).strip(),
+            previous_hotkey=values.get(
+                "CS2SA_PREVIOUS_HOTKEY",
+                DEFAULT_PREVIOUS_HOTKEY,
+            ).strip(),
+            next_hotkey=values.get(
+                "CS2SA_NEXT_HOTKEY",
+                DEFAULT_NEXT_HOTKEY,
+            ).strip(),
         )
 
 

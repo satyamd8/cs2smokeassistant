@@ -2,6 +2,8 @@ import base64
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -15,6 +17,7 @@ import numpy as np
 from obsws_python.error import OBSSDKRequestError
 
 from cs2_smoke_assistant.config import ImageSettings, RecognitionSettings
+from cs2_smoke_assistant.lineups import LineupDatabase
 from cs2_smoke_assistant.obs_capture import (
     CaptureResult,
     OBSCapture,
@@ -71,6 +74,8 @@ class ObsSettingsTests(unittest.TestCase):
                 "OBS_SOURCE": "CS2 Capture",
                 "OBS_SAVE_DIR": "captures",
                 "CS2SA_HOTKEY": "<f8>",
+                "CS2SA_PREVIOUS_HOTKEY": "<alt>+<f9>",
+                "CS2SA_NEXT_HOTKEY": "<alt>+<f10>",
             }
         )
 
@@ -80,7 +85,28 @@ class ObsSettingsTests(unittest.TestCase):
         self.assertEqual(settings.source_name, "CS2 Capture")
         self.assertEqual(settings.save_dir, Path("captures"))
         self.assertEqual(settings.hotkey, "<f8>")
+        self.assertEqual(settings.previous_hotkey, "<alt>+<f9>")
+        self.assertEqual(settings.next_hotkey, "<alt>+<f10>")
         self.assertNotIn("local-secret", repr(settings))
+
+    def test_navigation_hotkeys_reject_ctrl_space_and_movement_keys(self) -> None:
+        for hotkey in (
+            "<ctrl>+<alt>+<f6>",
+            "<alt>+<space>",
+            "<alt>+w",
+            "<alt>+<left>",
+            "<alt>+<page_up>",
+        ):
+            with self.subTest(hotkey=hotkey):
+                with self.assertRaisesRegex(OBSConfigurationError, "must not use"):
+                    OBSSettings(source_name="Game Capture", previous_hotkey=hotkey)
+
+    def test_capture_and_navigation_hotkeys_must_be_unique(self) -> None:
+        with self.assertRaisesRegex(OBSConfigurationError, "must be unique"):
+            OBSSettings(
+                source_name="Game Capture",
+                hotkey="<alt>+<f6>",
+            )
 
     def test_missing_source_and_invalid_port_are_rejected(self) -> None:
         with self.assertRaisesRegex(OBSConfigurationError, "OBS_SOURCE"):
@@ -214,6 +240,8 @@ class ObsCaptureTests(unittest.TestCase):
 
         image = np.zeros((12, 16, 3), dtype=np.uint8)
         capture_result = CaptureResult("Game Capture", image, None)
+        recognition_finished = threading.Event()
+        operations: list[str] = []
 
         class FakeCapture:
             settings = SimpleNamespace(source_name="Game Capture")
@@ -223,43 +251,98 @@ class ObsCaptureTests(unittest.TestCase):
 
             def capture_source(self) -> CaptureResult:
                 self.calls += 1
-                if self.calls == 1:
-                    return capture_result
-                raise KeyboardInterrupt
+                operations.append("capture")
+                return capture_result
 
         class FakeListener:
             instance: "FakeListener"
 
             def __init__(self, hotkeys: dict[str, Callable[[], None]]) -> None:
-                self.callback = next(iter(hotkeys.values()))
+                self.hotkeys = hotkeys
                 self.stopped = False
                 FakeListener.instance = self
 
             def start(self) -> None:
-                self.callback()
-                self.callback()
-
-            def wait(self) -> None:
-                return None
+                self.hotkeys["<alt>+<f6>"]()
+                self.hotkeys["<alt>+<f7>"]()
+                self.hotkeys["<ctrl>+<alt>+s"]()
 
             def stop(self) -> None:
                 self.stopped = True
 
+        class FakeRoot:
+            def __init__(self, owner: "FakeViewer") -> None:
+                self.owner = owner
+                self.poll_callback: Callable[[], None] | None = None
+                self.close_callback: Callable[[], None] | None = None
+                self.destroyed = False
+
+            def protocol(self, _name: str, callback: Callable[[], None]) -> None:
+                self.close_callback = callback
+
+            def after(self, _delay: int, callback: Callable[[], None]) -> None:
+                self.poll_callback = callback
+
+            def mainloop(self) -> None:
+                deadline = time.monotonic() + 2.0
+                while not self.destroyed and time.monotonic() < deadline:
+                    if self.poll_callback is not None:
+                        self.poll_callback()
+                    if recognition_finished.is_set() and len(self.owner.statuses) > 1:
+                        assert self.close_callback is not None
+                        self.close_callback()
+                    time.sleep(0.01)
+                if not self.destroyed:
+                    raise AssertionError("Viewer did not process the recognition update.")
+
+            def destroy(self) -> None:
+                self.destroyed = True
+
+        class FakeViewer:
+            instance: "FakeViewer"
+
+            def __init__(self) -> None:
+                self.statuses: list[str] = []
+                self.navigation: list[str] = []
+                self.root = FakeRoot(self)
+                FakeViewer.instance = self
+
+            def previous_lineup(self) -> None:
+                self.navigation.append("previous")
+
+            def next_lineup(self) -> None:
+                self.navigation.append("next")
+
+            def show_status(self, message: str) -> None:
+                self.statuses.append(message)
+
+            def show_spawn(self, map_name: str, spawn_id: str, lineups: object) -> None:
+                return None
+
+            def mainloop(self) -> None:
+                self.root.mainloop()
+
         fake_capture = FakeCapture()
 
-        def request_next_capture(*args: object) -> None:
-            FakeListener.instance.callback()
+        def finish_recognition(*args: object) -> list[object]:
+            operations.append("recognition")
+            recognition_finished.set()
+            return []
 
         output = StringIO()
         with (
             patch("pynput.keyboard.GlobalHotKeys", FakeListener),
-            patch.object(cli, "_run_recognition", side_effect=request_next_capture) as recognize,
+            patch("cs2_smoke_assistant.lineup_viewer.LineupViewer", FakeViewer),
+            patch.object(cli, "_run_recognition", side_effect=finish_recognition) as recognize,
             redirect_stdout(output),
         ):
             exit_code = cli._run_hotkey_listener(
                 fake_capture,
                 "<ctrl>+<alt>+s",
+                "<alt>+<f6>",
+                "<alt>+<f7>",
                 [],
+                LineupDatabase({}),
                 ImageSettings(),
                 RecognitionSettings(),
                 "phash",
@@ -267,10 +350,16 @@ class ObsCaptureTests(unittest.TestCase):
             )
 
         self.assertEqual(exit_code, 0)
-        self.assertEqual(fake_capture.calls, 2)
-        self.assertEqual(recognize.call_count, 1)
+        self.assertGreaterEqual(fake_capture.calls, 1)
+        self.assertEqual(fake_capture.calls, recognize.call_count)
+        self.assertEqual(operations, ["capture", "recognition"] * fake_capture.calls)
         self.assertTrue(FakeListener.instance.stopped)
-        self.assertIn("A capture is already pending", output.getvalue())
+        self.assertEqual(
+            set(FakeListener.instance.hotkeys),
+            {"<ctrl>+<alt>+s", "<alt>+<f6>", "<alt>+<f7>"},
+        )
+        self.assertEqual(FakeViewer.instance.navigation, ["previous", "next"])
+        self.assertIn("No confident spawn recognized", FakeViewer.instance.statuses[-1])
 
 
 if __name__ == "__main__":

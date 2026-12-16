@@ -6,6 +6,8 @@ import argparse
 import logging
 import queue
 import sys
+import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
 
@@ -16,9 +18,18 @@ from .algorithms import OrbRecognizer, PHashRecognizer, Recognizer
 from .config import ImageSettings, RecognitionSettings
 from .database import ReferenceImage, load_reference_database
 from .images import load_bgr_image
+from .lineups import (
+    Lineup,
+    LineupDatabase,
+    LineupDatabaseError,
+    import_lineup,
+    load_lineup_database,
+)
+from .lineup_retrieval import retrieve_lineups
 from .recognition import RecognitionResult, identify_spawn
 
 if TYPE_CHECKING:
+    from .lineup_viewer import LineupViewer
     from .obs_capture import CaptureResult, OBSCapture
 
 
@@ -43,6 +54,32 @@ def build_parser() -> argparse.ArgumentParser:
         "--listen",
         action="store_true",
         help="Wait for the configured global hotkey to capture and recognize.",
+    )
+    parser.add_argument(
+        "--lineups",
+        type=Path,
+        default=Path("database") / "lineups",
+        help="Lineup image root (default: database/lineups).",
+    )
+    parser.add_argument(
+        "--lineup-database",
+        type=Path,
+        default=Path("database") / "lineups.json",
+        help="Lineup metadata JSON (default: database/lineups.json).",
+    )
+    parser.add_argument(
+        "--import-lineup",
+        action="store_true",
+        help="Import a lineup image and add its metadata to the lineup database.",
+    )
+    parser.add_argument("--map", dest="lineup_map", help="Map identifier for importing.")
+    parser.add_argument("--spawn", dest="lineup_spawn", help="Spawn identifier for importing.")
+    parser.add_argument("--name", dest="lineup_name", help="Lineup display name.")
+    parser.add_argument("--image", dest="lineup_image", type=Path, help="Existing lineup image.")
+    parser.add_argument(
+        "--instructions",
+        dest="lineup_instructions",
+        help="Optional throwing instructions.",
     )
     parser.add_argument(
         "--references",
@@ -116,6 +153,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.top <= 0:
         parser.error("--top must be positive.")
 
+    if args.import_lineup:
+        if args.screenshot is not None or args.obs_test or args.listen:
+            parser.error("--import-lineup cannot be combined with a screenshot or OBS mode.")
+        if not all(
+            (args.lineup_map, args.lineup_spawn, args.lineup_name, args.lineup_image)
+        ):
+            parser.error(
+                "--import-lineup requires --map, --spawn, --name, and --image."
+            )
+        try:
+            lineup = import_lineup(
+                args.lineup_database,
+                args.lineups,
+                args.lineup_map,
+                args.lineup_spawn,
+                args.lineup_name,
+                args.lineup_image,
+                args.lineup_instructions,
+            )
+        except LineupDatabaseError as exc:
+            parser.error(str(exc))
+        print(f"Imported {lineup.name}: {lineup.image_path}")
+        return 0
+    if any(
+        value is not None
+        for value in (
+            args.lineup_map,
+            args.lineup_spawn,
+            args.lineup_name,
+            args.lineup_image,
+            args.lineup_instructions,
+        )
+    ):
+        parser.error("Lineup import options require --import-lineup.")
+
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
     if args.obs_test or args.listen:
         if args.screenshot is not None:
@@ -148,10 +220,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"No usable references found in '{args.references}'; "
                 "captures will be reported as unknown."
             )
+        try:
+            lineups = load_lineup_database(args.lineup_database, args.lineups)
+        except LineupDatabaseError as exc:
+            parser.error(str(exc))
         return _run_hotkey_listener(
             capture,
             obs_settings.hotkey,
+            obs_settings.previous_hotkey,
+            obs_settings.next_hotkey,
             references,
+            lineups,
             image_settings,
             recognition_settings,
             args.algorithm,
@@ -223,8 +302,9 @@ def _run_recognition(
     recognition_settings: RecognitionSettings,
     algorithm: str,
     top: int,
-) -> None:
+) -> list[RecognitionResult]:
     recognizers = _select_recognizers(algorithm)
+    results: list[RecognitionResult] = []
     for index, recognizer in enumerate(recognizers):
         if index:
             print()
@@ -235,7 +315,9 @@ def _run_recognition(
             image_settings,
             recognition_settings,
         )
+        results.append(result)
         _print_result(result, recognizer, top)
+    return results
 
 
 def _run_obs_test(capture: OBSCapture) -> int:
@@ -251,7 +333,10 @@ def _run_obs_test(capture: OBSCapture) -> int:
 def _run_hotkey_listener(
     capture: OBSCapture,
     hotkey: str,
+    previous_hotkey: str,
+    next_hotkey: str,
     references: Sequence[ReferenceImage],
+    lineups: LineupDatabase,
     image_settings: ImageSettings,
     recognition_settings: RecognitionSettings,
     algorithm: str,
@@ -266,7 +351,23 @@ def _run_hotkey_listener(
         )
         return 2
 
+    try:
+        import tkinter
+    except ImportError as exc:
+        print(f"Tkinter is unavailable; cannot open the lineup viewer: {exc}", file=sys.stderr)
+        return 2
+    try:
+        from .lineup_viewer import LineupViewer
+
+        viewer = LineupViewer()
+    except (ImportError, RuntimeError, tkinter.TclError) as exc:
+        print(f"Could not open the lineup image viewer: {exc}", file=sys.stderr)
+        return 2
+
     capture_requests: queue.Queue[None] = queue.Queue(maxsize=1)
+    navigation_requests: queue.Queue[int] = queue.Queue()
+    viewer_updates: queue.Queue[_ViewerUpdate] = queue.Queue()
+    stop_worker = threading.Event()
 
     def request_capture() -> None:
         try:
@@ -274,43 +375,144 @@ def _run_hotkey_listener(
         except queue.Full:
             print("A capture is already pending; ignoring this hotkey press.")
 
+    def request_navigation(offset: int) -> None:
+        navigation_requests.put_nowait(offset)
+
     try:
-        listener = GlobalHotKeys({hotkey: request_capture})
+        listener = GlobalHotKeys(
+            {
+                hotkey: request_capture,
+                previous_hotkey: lambda: request_navigation(-1),
+                next_hotkey: lambda: request_navigation(1),
+            }
+        )
         listener.start()
-        listener.wait()
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
-        print(f"Could not register global hotkey '{hotkey}': {exc}", file=sys.stderr)
+        viewer.root.destroy()
+        print(f"Could not register global hotkeys: {exc}", file=sys.stderr)
         return 2
 
-    print(
-        f"Listening for {hotkey} to capture OBS source "
-        f"'{capture.settings.source_name}'. Press Ctrl+C to stop."
-    )
-    try:
-        while True:
-            capture_requests.get()
+    def capture_worker() -> None:
+        while not stop_worker.is_set():
             try:
-                result = capture.capture_source()
-            except (OSError, ValueError, RuntimeError) as exc:
-                print(f"OBS capture failed: {exc}", file=sys.stderr)
+                capture_requests.get(timeout=0.1)
+            except queue.Empty:
                 continue
-            _print_capture(result)
             try:
-                _run_recognition(
-                    result.image,
+                capture_result = capture.capture_source()
+                _print_capture(capture_result)
+                recognition_results = _run_recognition(
+                    capture_result.image,
                     references,
                     image_settings,
                     recognition_settings,
                     algorithm,
                     top,
                 )
-            except (ValueError, cv2.error) as exc:
-                print(f"Recognition failed: {exc}", file=sys.stderr)
+                viewer_updates.put(_lineup_update_for_results(recognition_results, lineups))
+            except (OSError, ValueError, RuntimeError, cv2.error) as exc:
+                message = f"Capture or recognition failed: {exc}"
+                print(message, file=sys.stderr)
+                viewer_updates.put(_ViewerUpdate(message=message))
+
+    worker = threading.Thread(target=capture_worker, name="obs-capture-worker", daemon=True)
+
+    def poll_viewer_updates() -> None:
+        while True:
+            try:
+                offset = navigation_requests.get_nowait()
+            except queue.Empty:
+                break
+            if offset < 0:
+                viewer.previous_lineup()
+            else:
+                viewer.next_lineup()
+        while True:
+            try:
+                update = viewer_updates.get_nowait()
+            except queue.Empty:
+                break
+            _display_viewer_update(viewer, update)
+        if not stop_worker.is_set():
+            viewer.root.after(100, poll_viewer_updates)
+
+    def close_viewer() -> None:
+        stop_worker.set()
+        listener.stop()
+        viewer.root.destroy()
+
+    viewer.root.protocol("WM_DELETE_WINDOW", close_viewer)
+    viewer.show_status(
+        f"Capture: {hotkey} | Previous: {previous_hotkey} | Next: {next_hotkey}. "
+        "Waiting for a confident spawn recognition."
+    )
+    worker.start()
+    print(
+        f"Listening for {hotkey} to capture OBS source '{capture.settings.source_name}', "
+        f"{previous_hotkey} for previous lineup, and {next_hotkey} for next lineup. "
+        "Close the viewer or press Ctrl+C to stop."
+    )
+    viewer.root.after(100, poll_viewer_updates)
+    try:
+        viewer.mainloop()
     except KeyboardInterrupt:
         print("\nStopping OBS hotkey listener.")
     finally:
+        stop_worker.set()
         listener.stop()
+        try:
+            capture_requests.put_nowait(None)
+        except queue.Full:
+            pass
+        worker.join(timeout=1.0)
     return 0
+
+
+@dataclass(frozen=True)
+class _ViewerUpdate:
+    map_name: str | None = None
+    spawn_id: str | None = None
+    lineups: tuple[Lineup, ...] = ()
+    message: str | None = None
+
+
+def _lineup_update_for_results(
+    results: Sequence[RecognitionResult],
+    lineup_database: LineupDatabase,
+) -> _ViewerUpdate:
+    confident_spawns = {
+        (result.map_name, result.spawn_id)
+        for result in results
+        if result.confident and result.map_name is not None and result.spawn_id is not None
+    }
+    if not confident_spawns:
+        return _ViewerUpdate(message="No confident spawn recognized; lineup lookup skipped.")
+    if len(confident_spawns) > 1:
+        return _ViewerUpdate(
+            message="Recognition algorithms disagree; lineup lookup skipped."
+        )
+    map_name, spawn_id = next(iter(confident_spawns))
+    if map_name is None or spawn_id is None:
+        return _ViewerUpdate(message="No confident spawn recognized; lineup lookup skipped.")
+    recognition = next(
+        result
+        for result in results
+        if result.confident
+        and result.map_name == map_name
+        and result.spawn_id == spawn_id
+    )
+    return _ViewerUpdate(
+        map_name=map_name,
+        spawn_id=spawn_id,
+        lineups=retrieve_lineups(lineup_database, recognition),
+    )
+
+
+def _display_viewer_update(viewer: LineupViewer, update: _ViewerUpdate) -> None:
+    if update.map_name is not None and update.spawn_id is not None:
+        viewer.show_spawn(update.map_name, update.spawn_id, update.lineups)
+    else:
+        viewer.show_status(update.message or "No confident spawn recognized.")
 
 
 def _print_capture(result: CaptureResult) -> None:

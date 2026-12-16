@@ -2,8 +2,8 @@
 
 CS2 Smoke Assistant recognizes a map and spawn by comparing a screenshot with
 local reference screenshots. It supports OBS WebSocket source capture for
-hotkey-triggered recognition and file-based screenshot testing. Recognition
-uses two experimental approaches:
+hotkey-triggered recognition, a small local viewer for manually supplied smoke
+lineups, and file-based screenshot testing. Recognition uses two experimental approaches:
 
 - **pHash** compares perceptual hashes using Hamming distance (lower scores are
   closer).
@@ -62,6 +62,8 @@ OBS_PORT=port-number
 OBS_PASSWORD=your-local-OBS-password
 OBS_SOURCE=source-name
 CS2SA_HOTKEY=<ctrl>+<alt>+z
+CS2SA_PREVIOUS_HOTKEY=<alt>+<f6>
+CS2SA_NEXT_HOTKEY=<alt>+<f7>
 # OBS_SAVE_DIR=./captures
 ```
 
@@ -69,7 +71,10 @@ Set `OBS_SOURCE` to the exact, case-sensitive source name in OBS.
 `OBS_HOST` and `OBS_PORT` default to `127.0.0.1` and `4455`. `OBS_PASSWORD`
 defaults to an empty string; only leave it unset if OBS authentication is
 disabled. The hotkey defaults to Ctrl+Alt+S; pynput formats such as `<f8>` or
-`<ctrl>+<shift>+s` can be used to change it. To save captures for debugging,
+`<ctrl>+<shift>+s` can be used to change it. Global lineup navigation defaults
+to Alt+F6 for Previous and Alt+F7 for Next. Configure these with
+`CS2SA_PREVIOUS_HOTKEY` and `CS2SA_NEXT_HOTKEY`; navigation hotkeys cannot use
+Ctrl, Space, WASD, or arrow/navigation keys. To save captures for debugging,
 uncomment and configure `OBS_SAVE_DIR`.
 
 The application loads `.env` when starting either OBS mode, with `.env` values
@@ -95,11 +100,24 @@ Start the global hotkey listener to capture and recognize on Ctrl+Alt+S:
 python -m cs2_smoke_assistant --listen
 ```
 
-The listener processes one capture at a time; press Ctrl+C in the terminal to
-stop it. The hotkey is configurable with `CS2SA_HOTKEY`. Capture or recognition
-errors are printed, and the listener remains available for another attempt.
-`--listen` uses the same reference root, preprocessing options, algorithm
-selection, and thresholds as file mode.
+`--listen` opens a movable Tkinter lineup viewer. Move it to a second monitor
+if desired. The configured hotkey captures from OBS, then the existing
+recognizers look up lineups by matching the recognized map and spawn IDs. Use
+Alt+F6 and Alt+F7 to browse previous/next lineups even while the game has focus.
+The viewer's Previous/Next buttons or left/right arrow keys also work when the
+viewer has focus. A confident result is required; if recognition is uncertain
+or the algorithms disagree, no lineup lookup occurs and the viewer reports that
+status. If the spawn has no registered images, the viewer says so instead of
+closing. Missing or corrupt lineup images are skipped during database loading
+or reported by the viewer if they become unavailable later.
+
+The listener processes one capture at a time; close the viewer or press Ctrl+C
+in the terminal to stop it. Capture or recognition errors are printed, and the
+listener remains available for another attempt. The reference and lineup paths
+can be changed with `--references`, `--lineups`, and `--lineup-database`.
+`--listen` uses the same preprocessing options, algorithm selection, and
+thresholds as file mode. `--obs-test` and file-based screenshot testing remain
+available without opening the viewer.
 
 The existing screenshot-testing command is unchanged:
 
@@ -134,6 +152,59 @@ to the same spawn. Do not mix unrelated locations in a spawn directory.
 Supported image extensions are BMP, JPEG, PNG, TIFF, and WebP. The repository
 contains no generated reference screenshots; the empty reference folder is
 valid and results in a clear CLI message.
+
+## Smoke lineup database
+
+Spawn reference images and lineup images are kept separately. Existing files
+under `database/references/` are not moved or changed. Add lineups under
+`database/lineups/<map>/<spawn>/`; the starter `database/lineups.json` is empty
+and contains no example lineup data. A lineup record connects to a spawn using
+the exact map and spawn directory identifiers:
+
+```text
+database/
+    references/
+        mirage/
+            t_spawn_1/
+                1.png
+    lineups/
+        mirage/
+            t_spawn_1/
+                a_site_smoke.png
+    lineups.json
+```
+
+Use the importer to register an existing image. It validates the image, copies
+it to the matching lineup directory without overwriting existing files, creates
+a unique ID from the name, and updates `database/lineups.json`:
+
+```powershell
+python -m cs2_smoke_assistant --import-lineup `
+  --map mirage `
+  --spawn t_spawn_1 `
+  --name "A Site Smoke" `
+  --image "C:\path\to\my\a_site_smoke.png" `
+  --instructions "Stand at the marked spot, aim at the reference point, and throw."
+```
+
+`--instructions` is optional. Map and spawn IDs must be safe directory names
+using letters, numbers, dots, underscores, or hyphens. The JSON image path is
+stored relative to `database/lineups/` with forward slashes so it remains
+portable across operating systems. Existing lineup IDs are unique across the
+database; importing a second lineup with the same name automatically adds a
+numeric suffix. The importer does not download or generate lineup images.
+
+The database has this shape; the importer adds the actual records:
+
+```json
+{
+  "mirage": {
+    "t_spawn_1": {
+      "lineups": []
+    }
+  }
+}
+```
 
 ## Run recognition
 

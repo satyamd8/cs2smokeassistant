@@ -1,0 +1,93 @@
+{
+  "mirage": {
+    "t_spawn_1": {
+      "lineups": [
+        {
+          "id": "cat",
+          "name": "Cat",
+          "image": "mirage/t_spawn_1/cat.png"
+        },
+        {
+          "id": "window_2",
+          "name": "Window",
+          "image": "mirage/t_spawn_1/window_2.png",
+          "instructions": "Press W and jump at the same time, and release left click as you jump."
+        }
+      ]
+    },
+    "t_spawn_10": {
+      "lineups": [
+        {
+          "id": "cat_2",
+          "name": "Cat",
+          "image": "mirage/t_spawn_10/cat_2.png"
+        },
+        {
+          "id": "window_3",
+          "name": "Window",
+          "image": "mirage/t_spawn_10/window_3.png"
+        }
+      ]
+    },
+    "t_spawn_2": {
+      "lineups": [
+        {
+          "id": "cross",
+          "name": "Cross",
+          "image": "mirage/t_spawn_2/cross.png"
+        }
+      ]
+    },
+    "t_spawn_4": {
+      "lineups": [
+        {
+          "id": "cat_3",
+          "name": "Cat",
+          "image": "mirage/t_spawn_4/cat_3.png"
+        },
+        {
+          "id": "window_4",
+          "name": "Window",
+          "image": "mirage/t_spawn_4/window_4.png"
+        }
+      ]
+    },
+    "t_spawn_6": {
+      "lineups": [
+        {
+          "id": "cat_4",
+          "name": "Cat",
+          "image": "mirage/t_spawn_6/cat_4.png"
+        },
+        {
+          "id": "window_5",
+          "name": "Window",
+          "image": "mirage/t_spawn_6/window_5.png"
+        }
+      ]
+    },
+    "t_spawn_8": {
+      "lineups": [
+        {
+          "id": "cat_5",
+          "name": "Cat",
+          "image": "mirage/t_spawn_8/cat_5.png"
+        },
+        {
+          "id": "window_6",
+          "name": "Window",
+          "image": "mirage/t_spawn_8/window_6.png"
+        }
+      ]
+    },
+    "t_spawn_9": {
+      "lineups": [
+        {
+          "id": "cat_6",
+          "name": "Cat",
+          "image": "mirage/t_spawn_9/cat_6.png"
+        }
+      ]
+    }
+  }
+}
